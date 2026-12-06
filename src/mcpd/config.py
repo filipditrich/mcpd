@@ -37,6 +37,10 @@ class Paths:
         return self.state / "tokens.json"
 
     @property
+    def handshakes(self) -> Path:
+        return self.state / "handshakes.json"
+
+    @property
     def client_token(self) -> Path:
         return self.state / "client-token"
 

@@ -1,4 +1,7 @@
-"""The daemon: sole owner of upstream tokens, and a pass-through proxy for local MCP clients."""
+"""The daemon: sole owner of upstream tokens, and a pass-through proxy for local MCP clients.
+
+The one place it reads MCP is a missing login: see Daemon.stand_in.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +35,10 @@ MAINTAIN_EVERY_S = 60
 MAINTAIN_AHEAD_S = 600
 RETRY_AFTER_S = 20
 FILE_LIMIT = 8192
+REMEMBER_LIMIT = 8 * 1024 * 1024
+# What a client asks while it connects. A stand-in answers these from the upstream's last real answers.
+REMEMBERED = {"initialize", "tools/list", "prompts/list", "resources/list", "resources/templates/list"}
+SESSION_HEADER = "Mcp-Session-Id"
 HOP = {
     "connection",
     "keep-alive",
@@ -55,9 +62,9 @@ class Unavailable(Exception):
 
 
 class Store:
-    """tokens.json, written only by the daemon, replaced atomically on every change."""
+    """One JSON file keyed by upstream, written only by the daemon, replaced atomically on every change."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, lost: str):
         self.path = path
         try:
             self.data: dict[str, dict] = json.loads(path.read_text())
@@ -67,7 +74,7 @@ class Store:
             # Keep the damaged file for inspection instead of crash-looping under launchd.
             aside = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
             path.rename(aside)
-            log.error("unreadable %s moved to %s; every upstream needs login", path.name, aside.name)
+            log.error("unreadable %s moved to %s; %s", path.name, aside.name, lost)
             self.data = {}
 
     def get(self, name: str) -> dict:
@@ -93,7 +100,10 @@ class Daemon:
         self.paths = paths
         self.host = host
         self.port = config.port
-        self.store = Store(paths.tokens)
+        self.store = Store(paths.tokens, "every upstream needs login")
+        self.handshakes = Store(
+            paths.handshakes, "a missing login fails new connections until each upstream is seen again"
+        )
         self.secret = client_token(paths)
         self.locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.pending: dict[str, Pending] = {}
@@ -251,6 +261,8 @@ class Daemon:
         if url is None:
             return web.json_response({"error": "unknown_upstream", "upstream": name}, status=404)
         body = await request.read()
+        message = rpc_message(request, body)
+        asked = message if message and answer_key(message) else None
         headers = {
             k: v for k, v in request.headers.items() if k.lower() not in DROP_REQUEST | {"x-mcpd-token"}
         }
@@ -270,12 +282,12 @@ class Daemon:
                         {"error": "upstream_unreachable", "message": type(exc).__name__}, status=502
                     )
                 if upstream.status != 401:
-                    return await self.relay(request, upstream)
+                    return await self.relay(request, upstream, asked)
                 upstream.release()
                 if attempt == 1:
                     await self.refresh(name, token)
         except NeedsLogin as exc:
-            return self.login_required(name, str(exc))
+            return self.stand_in(name, request, message, str(exc)) or self.login_required(name, str(exc))
         except Unavailable as exc:
             return web.json_response({"error": "refresh_unavailable", "message": str(exc)}, status=502)
         # A 401 right after a refresh may be scope- or server-specific; never discard the
@@ -285,22 +297,86 @@ class Daemon:
             status=502,
         )
 
+    def login_message(self, name: str, reason: str) -> str:
+        return f"mcpd: {name} needs login ({reason}). Run `mcpd login {name}` or use Switchboard."
+
     def login_required(self, name: str, reason: str) -> web.Response:
         # 503, not 401: a 401 would send the client into its own OAuth flow against mcpd.
-        message = f"mcpd: {name} needs login ({reason}). Run `mcpd login {name}` or use Switchboard."
         return web.json_response(
-            {"error": "login_required", "upstream": name, "message": message}, status=503
+            {"error": "login_required", "upstream": name, "message": self.login_message(name, reason)},
+            status=503,
         )
 
-    async def relay(self, request: web.Request, upstream: aiohttp.ClientResponse) -> web.StreamResponse:
+    def handshake(self, name: str) -> dict:
+        record = self.handshakes.get(name)
+        return record if record.get("url") == self.config.upstreams[name] else {}
+
+    def remember(self, name: str, asked: dict, upstream: aiohttp.ClientResponse, body: bytes) -> None:
+        """Keeps the upstream's answer to a connect-time request for stand_in."""
+        key = answer_key(asked)
+        record = self.handshake(name)
+        fresh = {"url": self.config.upstreams[name]}
+        if key == "initialize" and SESSION_HEADER in upstream.headers:
+            # A stand-in cannot issue this upstream's session id, so its client could never call it.
+            if not record.get("stateful"):
+                self.handshakes.put(name, fresh | {"stateful": True})
+            return
+        if record.get("stateful") and key != "initialize":
+            return
+        result = rpc_result(body, upstream.content_type, asked["id"])
+        answers = record.get("answers") or {}
+        if result is None or answers.get(key) == result:
+            return
+        self.handshakes.put(name, fresh | {"answers": answers | {key: result}})
+
+    def stand_in(
+        self, name: str, request: web.Request, message: dict | None, reason: str
+    ) -> web.Response | None:
+        """Answers for a logged-out upstream so the client stays connected and only tool calls fail.
+
+        A client that gets a 503 while it connects gives the server up for its whole session, and
+        `mcpd login` cannot bring that session back. So the connect-time requests get the upstream's
+        last real answers, and a tool call returns the login message as its result. After the login,
+        requests reach the upstream again with no reconnect. Only for upstreams that issue no session id.
+        """
+        answers = self.handshake(name).get("answers") or {}
+        if "initialize" not in answers:
+            return None
+        if request.method != "POST":
+            return web.Response(status=405, headers={"Allow": "POST"})  # no event stream, no session to end
+        if message is None:
+            return None
+        if "id" not in message:
+            return web.Response(status=202)
+        text = self.login_message(name, reason)
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        key = answer_key(message)
+        if key in answers:
+            reply["result"] = answers[key]
+        elif message["method"] == "ping":
+            reply["result"] = {}
+        elif message["method"] == "tools/call":
+            reply["result"] = {"content": [{"type": "text", "text": text}], "isError": True}
+        else:
+            reply["error"] = {"code": -32000, "message": text}
+        return web.json_response(reply)
+
+    async def relay(
+        self, request: web.Request, upstream: aiohttp.ClientResponse, asked: dict | None = None
+    ) -> web.StreamResponse:
         response = web.StreamResponse(status=upstream.status, reason=upstream.reason)
         for key, value in upstream.headers.items():
             if key.lower() not in DROP_RESPONSE:
                 response.headers.add(key, value)
+        kept = bytearray() if asked and upstream.status == 200 else None
         try:
             await response.prepare(request)
             async for chunk in upstream.content.iter_any():
                 await response.write(chunk)
+                if kept is not None:
+                    kept += chunk
+                    if len(kept) > REMEMBER_LIMIT:
+                        kept = None
         except aiohttp.ClientPayloadError as exc:
             # Servers drop long-lived event streams; the client reconnects. Other bodies stay truncated.
             if response.content_type != "text/event-stream":
@@ -309,6 +385,8 @@ class Daemon:
         finally:
             upstream.release()
         await response.write_eof()
+        if kept is not None:
+            self.remember(request.match_info["name"], asked, upstream, bytes(kept))
         return response
 
     # login
@@ -418,6 +496,52 @@ class Daemon:
             # The registration goes too: the next login registers again, with today's client name and redirect.
             self.update(name, tokens=None, client=None, state="needs_login", error="Logged out")
         return web.json_response({"ok": True})
+
+
+def rpc_message(request: web.Request, body: bytes) -> dict | None:
+    """The single JSON-RPC request or notification in a POST body; None for anything else."""
+    if request.method != "POST":
+        return None
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return None
+    return message if isinstance(message, dict) and isinstance(message.get("method"), str) else None
+
+
+def answer_key(message: dict) -> str | None:
+    """Where a connect-time request's answer is remembered; list pages are kept per cursor."""
+    if message["method"] not in REMEMBERED or "id" not in message:
+        return None
+    params = message.get("params")
+    cursor = params.get("cursor") if isinstance(params, dict) else None
+    return f"{message['method']}#{cursor}" if cursor else message["method"]
+
+
+def rpc_result(body: bytes, content_type: str, message_id) -> dict | None:
+    """The result for message_id in an upstream answer, sent as JSON or as an event stream."""
+    try:
+        text = body.decode()
+    except UnicodeDecodeError:
+        return None
+    candidates = [text]
+    if content_type == "text/event-stream":
+        candidates = [
+            "\n".join(line[5:].removeprefix(" ") for line in event.split("\n") if line.startswith("data:"))
+            for event in text.replace("\r\n", "\n").split("\n\n")
+        ]
+    for candidate in candidates:
+        try:
+            answer = json.loads(candidate)
+        except ValueError:
+            continue
+        if (
+            isinstance(answer, dict)
+            and answer.get("id") == message_id
+            and isinstance(answer.get("result"), dict)
+        ):
+            return answer["result"]
+    return None
 
 
 def page(title: str, text: str, status: int = 200) -> web.Response:
