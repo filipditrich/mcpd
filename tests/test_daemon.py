@@ -322,3 +322,90 @@ async def test_unreadable_token_file_is_set_aside(upstream, paths):
         assert list(paths.state.glob("tokens.json.corrupt-*"))
     finally:
         await d.stop()
+
+
+INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+TOOLS = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+
+def end_login(upstream: FakeUpstream) -> None:
+    upstream.expire_access()
+    upstream.token_failure = "invalid_grant"
+
+
+async def test_logged_out_stateless_upstream_keeps_new_sessions_connected(daemon, upstream, http):
+    # Catches: a 503 on the handshake. Claude Code retries a first connect three times, then gives the
+    # server up for the whole session; `mcpd login` cannot bring that session back.
+    upstream.stateless = True
+    await call(daemon, http, INITIALIZE)
+    await call(daemon, http, TOOLS)
+    end_login(upstream)
+    initialized = await call(daemon, http, INITIALIZE | {"id": 10})
+    assert initialized.status == 200
+    assert "WWW-Authenticate" not in initialized.headers
+    assert await initialized.json() == {"jsonrpc": "2.0", "id": 10, "result": {"echo": INITIALIZE}}
+    notified = await call(daemon, http, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert notified.status == 202
+    listed = await call(daemon, http, TOOLS | {"id": 11})
+    assert await listed.json() == {"jsonrpc": "2.0", "id": 11, "result": {"echo": TOOLS}}
+    stream = await http.get(f"http://127.0.0.1:{daemon.port}/fake", headers={TOKEN_HEADER: daemon.secret})
+    assert stream.status == 405
+    called = await call(daemon, http, {"jsonrpc": "2.0", "id": 12, "method": "tools/call"})
+    result = (await called.json())["result"]
+    assert result["isError"] is True
+    assert "mcpd login fake" in result["content"][0]["text"]
+    assert daemon.status()["upstreams"][0]["state"] == "needs_login"
+
+
+async def test_session_connected_while_logged_out_reaches_the_upstream_after_login(daemon, upstream, http):
+    # Catches: the stand-in outliving the missing login, which would still need a reconnect.
+    upstream.stateless = True
+    await call(daemon, http, INITIALIZE)
+    end_login(upstream)
+    assert (await call(daemon, http, INITIALIZE | {"id": 10})).status == 200
+    upstream.token_failure = None
+    await login(daemon, http)
+    request = {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "x"}}
+    called = await call(daemon, http, request)
+    assert await called.json() == {"jsonrpc": "2.0", "id": 13, "result": {"echo": request}}
+    assert upstream.mcp_requests[-1]["body"] == request
+
+
+async def test_upstream_with_session_ids_still_reports_login_required(daemon, upstream, http):
+    # Catches: a stand-in handshake for an upstream that issues Mcp-Session-Id. The client would hold
+    # no session id and every call after the login would be refused, with no hint to reconnect.
+    await call(daemon, http, INITIALIZE)
+    end_login(upstream)
+    response = await call(daemon, http, INITIALIZE | {"id": 10})
+    assert response.status == 503
+    assert (await response.json())["error"] == "login_required"
+
+
+async def test_upstream_never_seen_reports_login_required(upstream, paths, http):
+    # Catches: inventing a handshake. With no real answer to replay, the client must see the failure.
+    upstream.stateless = True
+    never_logged_in = await started(upstream, paths)
+    try:
+        response = await call(never_logged_in, http, INITIALIZE)
+        assert response.status == 503
+        assert (await response.json())["error"] == "login_required"
+    finally:
+        await never_logged_in.stop()
+
+
+async def test_event_stream_handshake_is_remembered_across_a_restart(daemon, upstream, paths, http):
+    # Catches: reading only JSON answers (the NFCtron MCP host answers a POST as an event stream), and
+    # keeping the answers in memory only (the daemon restarts on every update and reboot).
+    upstream.stateless = True
+    upstream.sse_answers = True
+    await call(daemon, http, INITIALIZE)
+    await daemon.stop()
+    again = await started(upstream, paths)
+    try:
+        end_login(upstream)
+        response = await call(again, http, INITIALIZE | {"id": 10})
+        assert response.status == 200
+        assert await response.json() == {"jsonrpc": "2.0", "id": 10, "result": {"echo": INITIALIZE}}
+        assert stat.S_IMODE(paths.handshakes.stat().st_mode) == 0o600
+    finally:
+        await again.stop()

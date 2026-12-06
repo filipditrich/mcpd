@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import secrets
 from urllib.parse import urlencode
 
@@ -22,6 +23,8 @@ class FakeUpstream:
         self.token_delay = 0.0
         self.reject_all = False
         self.publishes_mcpd = False  # serve /clients/mcpd and accept it as a client id
+        self.stateless = False  # issue no Mcp-Session-Id, like the NFCtron MCP host
+        self.sse_answers = False  # answer a POST as an event stream instead of JSON
         self.mcp_requests: list[dict] = []
         self.sse_gate = asyncio.Event()
         self.runner: web.AppRunner | None = None
@@ -82,10 +85,15 @@ class FakeUpstream:
             await response.write(b'data: {"n": 1}\n\n')
             request.transport.close()  # mid-chunk, the way servers drop long-lived streams
             return response
-        return web.json_response(
-            {"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body}},
-            headers={"Mcp-Session-Id": "session-1"},
-        )
+        answer = {"jsonrpc": "2.0", "id": body.get("id"), "result": {"echo": body}}
+        headers = {} if self.stateless else {"Mcp-Session-Id": "session-1"}
+        if self.sse_answers:
+            return web.Response(
+                text=f"event: message\r\ndata: {json.dumps(answer)}\r\n\r\n",
+                content_type="text/event-stream",
+                headers=headers,
+            )
+        return web.json_response(answer, headers=headers)
 
     async def resource_metadata(self, _request: web.Request) -> web.Response:
         return web.json_response(
